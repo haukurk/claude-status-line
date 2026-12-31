@@ -11,9 +11,11 @@ A custom status line for [Claude Code](https://claude.com/claude-code) that disp
 | Segment | Description |
 |---------|-------------|
 | **Model** | Current model name (e.g., Opus 4.6) |
+| **Account** | Login email, or display name if there is no email |
 | **CWD@Branch** | Current folder name, git branch, and file changes (+/-) |
 | **Tokens** | Used / total context window tokens (% used) |
 | **Effort** | Reasoning effort level (low, med, high) |
+| **rc ●** | Shown when remote control is active for the session |
 | **5h** | 5-hour rate limit usage percentage and reset time |
 | **7d** | 7-day rate limit usage percentage and reset time |
 | **Extra** | Extra usage credits spent / limit (if enabled) |
@@ -23,7 +25,7 @@ Usage percentages are color-coded: green (<50%) → yellow (≥50%) → orange (
 
 ## Requirements
 
-- `jq` — for JSON parsing
+- `jq` 1.6 or later — for JSON parsing
 - `curl` — for fetching usage data from the Anthropic API
 - Claude Code with OAuth authentication (Pro/Max subscription)
 
@@ -37,7 +39,7 @@ Claude Code will download the script, save it to your Claude config directory, a
 
 ## Caching
 
-Usage data from the Anthropic API is cached for 60 seconds at `/tmp/claude/statusline-usage-cache-<hash>.json` to avoid excessive API calls. The cache is shared across all Claude Code instances using the same config directory.
+Usage data from the Anthropic API is cached for 60 seconds at `/tmp/claude/statusline-usage-<config folder>.json` to avoid excessive API calls. The cache is shared across all Claude Code instances using the same config directory.
 
 ## Update Notifications
 
