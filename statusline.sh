@@ -62,6 +62,21 @@ usage_color() {
 # Resolve config directory: CLAUDE_CONFIG_DIR (set by alias) or default ~/.claude
 claude_config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
+# Resolve the account label (email) for the active login.
+# Config lives at $CLAUDE_CONFIG_DIR/.claude.json when CLAUDE_CONFIG_DIR is set,
+# otherwise at $HOME/.claude.json. Prefer email, fall back to display name.
+get_account_label() {
+    local cfg=""
+    if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ]; then
+        cfg="$CLAUDE_CONFIG_DIR/.claude.json"
+    elif [ -f "$HOME/.claude.json" ]; then
+        cfg="$HOME/.claude.json"
+    fi
+    [ -z "$cfg" ] && return
+    jq -r '.oauthAccount.emailAddress // .oauthAccount.displayName // empty' "$cfg" 2>/dev/null
+}
+account_label=$(get_account_label)
+
 # Return 0 (true) if $1 > $2 using semantic versioning
 version_gt() {
     local a="${1#v}" b="${2#v}"
@@ -118,6 +133,12 @@ fi
 out=""
 out+="${blue}${model_name}${reset}"
 
+# Active account (login email)
+if [ -n "$account_label" ]; then
+    out+=" ${dim}|${reset} "
+    out+="${purple}${account_label}${reset}"
+fi
+
 # Current working directory
 cwd=$(echo "$input" | jq -r '.cwd // empty')
 if [ -n "$cwd" ]; then
@@ -144,6 +165,15 @@ case "$effort_level" in
     max)    out+="${red}${effort_level}${reset}" ;;
     *)      out+="${green}${effort_level}${reset}" ;;
 esac
+
+# Remote Control: the session is bridged to claude.ai (followable/controllable
+# from another device) when CLAUDE_CODE_BRIDGE_SESSION_ID is set in the env,
+# which the statusline subprocess inherits. Claude Code does not (yet) expose
+# this in the statusline JSON, so the env var is the signal.
+if [ -n "$CLAUDE_CODE_BRIDGE_SESSION_ID" ]; then
+    out+=" ${dim}|${reset} "
+    out+="${white}rc${reset} ${green}●${reset}"
+fi
 
 # ===== Cross-platform OAuth token resolution (from statusline.sh) =====
 # Tries credential sources in order: env var → macOS Keychain → Linux creds file → GNOME Keyring

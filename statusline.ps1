@@ -96,6 +96,23 @@ $remainComma = Format-Commas ($size - $current)
 # Config directory (respects CLAUDE_CONFIG_DIR override)
 $claudeConfigDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".claude" }
 
+# Resolve the account label (email) for the active login.
+# Config lives at $CLAUDE_CONFIG_DIR/.claude.json when CLAUDE_CONFIG_DIR is set,
+# otherwise at $HOME/.claude.json. Prefer email, fall back to display name.
+$accountLabel = ""
+$accountCfg = if ($env:CLAUDE_CONFIG_DIR -and (Test-Path (Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"))) {
+    Join-Path $env:CLAUDE_CONFIG_DIR ".claude.json"
+} elseif (Test-Path (Join-Path $env:USERPROFILE ".claude.json")) {
+    Join-Path $env:USERPROFILE ".claude.json"
+} else { $null }
+if ($accountCfg) {
+    try {
+        $acct = (Get-Content $accountCfg -Raw | ConvertFrom-Json).oauthAccount
+        if ($acct.emailAddress) { $accountLabel = $acct.emailAddress }
+        elseif ($acct.displayName) { $accountLabel = $acct.displayName }
+    } catch {}
+}
+
 # Check reasoning effort
 $effortLevel = "medium"
 if ($env:CLAUDE_CODE_EFFORT_LEVEL) {
@@ -113,6 +130,12 @@ if ($env:CLAUDE_CODE_EFFORT_LEVEL) {
 # ===== Build single-line output =====
 $out = ""
 $out += "${blue}${modelName}${reset}"
+
+# Active account (login email)
+if ($accountLabel) {
+    $out += " ${dim}|${reset} "
+    $out += "${purple}${accountLabel}${reset}"
+}
 
 # Current working directory
 $cwd = $data.cwd
@@ -154,6 +177,15 @@ switch ($effortLevel) {
     "xhigh"  { $out += "${purple}${effortLevel}${reset}" }
     "max"    { $out += "${red}${effortLevel}${reset}" }
     default  { $out += "${green}${effortLevel}${reset}" }
+}
+
+# Remote Control: the session is bridged to claude.ai (followable/controllable
+# from another device) when CLAUDE_CODE_BRIDGE_SESSION_ID is set in the env,
+# which the statusline subprocess inherits. Claude Code does not (yet) expose
+# this in the statusline JSON, so the env var is the signal.
+if ($env:CLAUDE_CODE_BRIDGE_SESSION_ID) {
+    $out += " ${dim}|${reset} "
+    $out += "${white}rc${reset} ${green}$([char]0x25CF)${reset}"
 }
 
 # ===== OAuth token resolution =====
