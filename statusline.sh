@@ -5,7 +5,7 @@
 set -f  # disable globbing
 VERSION="1.1.1"
 
-input=$(cat)
+IFS= read -r -d '' input
 
 if [ -z "$input" ]; then
     printf "Claude"
@@ -24,43 +24,49 @@ white='\033[38;2;220;220;220m'
 dim='\033[2m'
 reset='\033[0m'
 
-# Format token counts (e.g., 50k / 200k)
+# Format token counts (e.g., 50k / 200k) into $REPLY, without starting a process
 format_tokens() {
-    local num=$1
+    local num=$1 v
     if [ "$num" -ge 1000000 ]; then
-        awk "BEGIN {v=sprintf(\"%.1f\",$num/1000000)+0; if(v==int(v)) printf \"%dm\",v; else printf \"%.1fm\",v}"
+        printf -v v '%d.%06d' $(( num / 1000000 )) $(( num % 1000000 ))
+        printf -v v '%.1f' "$v"
+        REPLY="${v%.0}m"
     elif [ "$num" -ge 1000 ]; then
-        awk "BEGIN {printf \"%.0fk\", $num / 1000}"
+        printf -v v '%d.%03d' $(( num / 1000 )) $(( num % 1000 ))
+        printf -v REPLY '%.0fk' "$v"
     else
-        printf "%d" "$num"
+        REPLY=$num
     fi
 }
 
-# Format number with commas (e.g., 134,938)
-format_commas() {
-    printf "%'d" "$1"
-}
-
-# Return color escape based on usage percentage.
+# Set $REPLY to the color escape for a usage percentage.
 # At ≥90% the color pulses between two red shades based on wall-clock seconds,
 # so a refresh lands on a different frame each time and the segment feels alive.
 # Usage: usage_color <pct>
 usage_color() {
     local pct=$1
     if [ "$pct" -ge 90 ]; then
-        if [ $(( $(date +%s) % 2 )) -eq 0 ]; then
-            printf '\033[38;2;255;85;85m'
+        if [ $(( now % 2 )) -eq 0 ]; then
+            REPLY='\033[38;2;255;85;85m'
         else
-            printf '\033[38;2;255;160;160m'
+            REPLY='\033[38;2;255;160;160m'
         fi
-    elif [ "$pct" -ge 70 ]; then echo "$orange"
-    elif [ "$pct" -ge 50 ]; then echo "$yellow"
-    else echo "$green"
+    elif [ "$pct" -ge 70 ]; then REPLY=$orange
+    elif [ "$pct" -ge 50 ]; then REPLY=$yellow
+    else REPLY=$green
     fi
 }
 
 # Resolve config directory: CLAUDE_CONFIG_DIR (set by alias) or default ~/.claude
 claude_config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
+# Print a file's modification time as epoch seconds
+file_mtime() {
+    case "$OSTYPE" in
+        darwin*|*bsd*) stat -f %m "$1" 2>/dev/null ;;
+        *)             stat -c %Y "$1" 2>/dev/null ;;
+    esac
+}
 
 # Return 0 (true) if $1 > $2 using semantic versioning
 version_gt() {
@@ -78,48 +84,77 @@ version_gt() {
     return 1
 }
 # ===== Extract data from JSON =====
-model_name=$(echo "$input" | jq -r '.model.display_name // "Claude"')
-model_name=$(echo "$model_name" | sed 's/ *(\([0-9.]*[kKmM]*\) context)/ \1/')  # "(1M context)" → "1M"
+# This script runs every few seconds in every open session, so one jq call reads
+# everything (input, settings, version cache) and formats the reset times.
+settings_path="$claude_config_dir/settings.json"
+[ -r "$settings_path" ] || settings_path=/dev/null
+version_cache_file="/tmp/claude/statusline-version-cache.json"
+version_src="$version_cache_file"
+[ -r "$version_src" ] || version_src=/dev/null
+
+# Account config lives at $CLAUDE_CONFIG_DIR/.claude.json when CLAUDE_CONFIG_DIR is
+# set, otherwise at $HOME/.claude.json. The label prefers email, then display name.
+account_path="$HOME/.claude.json"
+[ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ] && account_path="$CLAUDE_CONFIG_DIR/.claude.json"
+[ -r "$account_path" ] || account_path=/dev/null
+
+IFS=$'\x1f' read -r now model_name size input_tokens cache_create cache_read cwd effort_val latest_tag account_label \
+    builtin_five_hour_pct builtin_five_hour_reset five_hour_reset five_hour_iso \
+    builtin_seven_day_pct builtin_seven_day_reset seven_day_reset seven_day_iso <<< "$(
+    jq -r --rawfile settings "$settings_path" --rawfile version "$version_src" \
+          --rawfile account "$account_path" '
+        def file($raw): ($raw | fromjson?) // {};
+        def epoch: tonumber? // null | if . == 0 then null else . end;
+        def local($f): epoch | if . then strflocaltime($f) else "" end;
+        def iso: epoch | if . then todate else "" end;
+        (.rate_limits.five_hour // {}) as $f | (.rate_limits.seven_day // {}) as $s |
+        [ (now | floor),
+          (.model.display_name // "Claude" | sub(" *\\((?<n>[0-9.]*[kKmM]*) context\\)"; " \(.n)")),  # "(1M context)" → "1M"
+          (.context_window.context_window_size // 200000),
+          (.context_window.current_usage.input_tokens // 0),
+          (.context_window.current_usage.cache_creation_input_tokens // 0),
+          (.context_window.current_usage.cache_read_input_tokens // 0),
+          (.cwd // ""),
+          (file($settings).effortLevel // ""),
+          (file($version).tag_name // ""),
+          (file($account).oauthAccount | .emailAddress // .displayName // ""),
+          ($f.used_percentage // ""), ($f.resets_at // ""),
+          ($f.resets_at | local("%H:%M")), ($f.resets_at | iso),
+          ($s.used_percentage // ""), ($s.resets_at // ""),
+          ($s.resets_at | local("%b %-d, %H:%M")), ($s.resets_at | iso)
+        ] | map(tostring) | join("\u001f")' <<< "$input" 2>/dev/null
+)"
+[ -n "$now" ] || now=$(date +%s)
+[ -n "$model_name" ] || model_name="Claude"
 
 # Context window
-size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
-[ "$size" -eq 0 ] 2>/dev/null && size=200000
+[ "${size:-0}" -eq 0 ] 2>/dev/null && size=200000
 
 # Token usage
-input_tokens=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')
-cache_create=$(echo "$input" | jq -r '.context_window.current_usage.cache_creation_input_tokens // 0')
-cache_read=$(echo "$input" | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')
 current=$(( input_tokens + cache_create + cache_read ))
-
-used_tokens=$(format_tokens $current)
-total_tokens=$(format_tokens $size)
+format_tokens "$current"; used_tokens=$REPLY
+format_tokens "$size"; total_tokens=$REPLY
 
 if [ "$size" -gt 0 ]; then
     pct_used=$(( current * 100 / size ))
 else
     pct_used=0
 fi
-pct_remain=$(( 100 - pct_used ))
-
-used_comma=$(format_commas $current)
-remain_comma=$(format_commas $(( size - current )))
 
 # Check reasoning effort
-settings_path="$claude_config_dir/settings.json"
-effort_level="medium"
-if [ -n "$CLAUDE_CODE_EFFORT_LEVEL" ]; then
-    effort_level="$CLAUDE_CODE_EFFORT_LEVEL"
-elif [ -f "$settings_path" ]; then
-    effort_val=$(jq -r '.effortLevel // empty' "$settings_path" 2>/dev/null)
-    [ -n "$effort_val" ] && effort_level="$effort_val"
-fi
+effort_level="${CLAUDE_CODE_EFFORT_LEVEL:-${effort_val:-medium}}"
 
 # ===== Build single-line output =====
 out=""
 out+="${blue}${model_name}${reset}"
 
+# Active account (login email)
+if [ -n "$account_label" ]; then
+    out+=" ${dim}|${reset} "
+    out+="${purple}${account_label}${reset}"
+fi
+
 # Current working directory
-cwd=$(echo "$input" | jq -r '.cwd // empty')
 if [ -n "$cwd" ]; then
     display_dir="${cwd##*/}"
     git_branch=$(git -C "${cwd}" rev-parse --abbrev-ref HEAD 2>/dev/null)
@@ -127,7 +162,14 @@ if [ -n "$cwd" ]; then
     out+="${cyan}${display_dir}${reset}"
     if [ -n "$git_branch" ]; then
         out+="${dim}@${reset}${green}${git_branch}${reset}"
-        git_stat=$(git -C "${cwd}" diff --numstat 2>/dev/null | awk '{a+=$1; d+=$2} END {if (a+d>0) printf "+%d -%d", a, d}')
+        shortstat=$(git -C "${cwd}" diff --shortstat 2>/dev/null)
+        git_stat=""
+        if [ -n "$shortstat" ]; then
+            added=0; deleted=0
+            [[ "$shortstat" =~ ([0-9]+)\ insertion ]] && added=${BASH_REMATCH[1]}
+            [[ "$shortstat" =~ ([0-9]+)\ deletion ]] && deleted=${BASH_REMATCH[1]}
+            [ $(( added + deleted )) -gt 0 ] && git_stat="+$added -$deleted"
+        fi
         [ -n "$git_stat" ] && out+=" ${dim}(${reset}${green}${git_stat%% *}${reset} ${red}${git_stat##* }${reset}${dim})${reset}"
     fi
 fi
@@ -144,6 +186,15 @@ case "$effort_level" in
     max)    out+="${red}${effort_level}${reset}" ;;
     *)      out+="${green}${effort_level}${reset}" ;;
 esac
+
+# Remote Control: the session is bridged to claude.ai (followable/controllable
+# from another device) when CLAUDE_CODE_BRIDGE_SESSION_ID is set in the env,
+# which the statusline subprocess inherits. Claude Code does not (yet) expose
+# this in the statusline JSON, so the env var is the signal.
+if [ -n "$CLAUDE_CODE_BRIDGE_SESSION_ID" ]; then
+    out+=" ${dim}|${reset} "
+    out+="${white}rc${reset} ${green}●${reset}"
+fi
 
 # ===== Cross-platform OAuth token resolution (from statusline.sh) =====
 # Tries credential sources in order: env var → macOS Keychain → Linux creds file → GNOME Keyring
@@ -204,36 +255,18 @@ get_oauth_token() {
 # ===== LINE 2 & 3: Usage limits with progress bars =====
 # First, try to use rate_limits data provided directly by Claude Code in the JSON input.
 # This is the most reliable source — no OAuth token or API call required.
-builtin_five_hour_pct=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-builtin_five_hour_reset=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // empty')
-builtin_seven_day_pct=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
-builtin_seven_day_reset=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at // empty')
-
 use_builtin=false
 if [ -n "$builtin_five_hour_pct" ] || [ -n "$builtin_seven_day_pct" ]; then
     use_builtin=true
 fi
 
 # Cache setup — shared across all Claude Code instances to avoid rate limits
-claude_config_dir_hash=$(echo -n "$claude_config_dir" | shasum -a 256 2>/dev/null || echo -n "$claude_config_dir" | sha256sum 2>/dev/null)
-claude_config_dir_hash=$(echo "$claude_config_dir_hash" | cut -c1-8)
-cache_file="/tmp/claude/statusline-usage-cache-${claude_config_dir_hash}.json"
+cache_file="/tmp/claude/statusline-usage-${claude_config_dir//[^A-Za-z0-9]/_}.json"
 cache_max_age=60  # seconds between API calls
-mkdir -p /tmp/claude
+[ -d /tmp/claude ] || mkdir -p /tmp/claude
 
 needs_refresh=true
 usage_data=""
-
-# Always load cache — used as primary source for API path, and as fallback when builtin reports zero
-if [ -f "$cache_file" ] && [ -s "$cache_file" ]; then
-    cache_mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null)
-    now=$(date +%s)
-    cache_age=$(( now - cache_mtime ))
-    if [ "$cache_age" -lt "$cache_max_age" ]; then
-        needs_refresh=false
-    fi
-    usage_data=$(cat "$cache_file" 2>/dev/null)
-fi
 
 # When builtin values are all zero AND reset timestamps are missing, it likely indicates
 # an API failure on Claude's side — fall through to cached data instead of displaying
@@ -256,6 +289,15 @@ if $use_builtin; then
 fi
 
 if ! $effective_builtin; then
+    if [ -f "$cache_file" ] && [ -s "$cache_file" ]; then
+        cache_mtime=$(file_mtime "$cache_file")
+        cache_age=$(( now - cache_mtime ))
+        if [ "$cache_age" -lt "$cache_max_age" ]; then
+            needs_refresh=false
+        fi
+        usage_data=$(cat "$cache_file" 2>/dev/null)
+    fi
+
     # Fetch fresh data if cache is stale (shared across all Claude Code instances to avoid rate limits)
     if $needs_refresh; then
         touch "$cache_file"  # stampede lock: prevent parallel panes from fetching simultaneously
@@ -355,20 +397,18 @@ if $effective_builtin; then
     # resets_at values are Unix epoch integers in this source
     if [ -n "$builtin_five_hour_pct" ]; then
         five_hour_pct=$(printf "%.0f" "$builtin_five_hour_pct")
-        five_hour_color=$(usage_color "$five_hour_pct")
+        usage_color "$five_hour_pct"; five_hour_color=$REPLY
         out+="${sep}${white}5h${reset} ${five_hour_color}${five_hour_pct}%${reset}"
         if [ -n "$builtin_five_hour_reset" ] && [ "$builtin_five_hour_reset" != "null" ]; then
-            five_hour_reset=$(date -j -r "$builtin_five_hour_reset" +"%H:%M" 2>/dev/null || date -d "@$builtin_five_hour_reset" +"%H:%M" 2>/dev/null)
             [ -n "$five_hour_reset" ] && out+=" ${dim}@${five_hour_reset}${reset}"
         fi
     fi
 
     if [ -n "$builtin_seven_day_pct" ]; then
         seven_day_pct=$(printf "%.0f" "$builtin_seven_day_pct")
-        seven_day_color=$(usage_color "$seven_day_pct")
+        usage_color "$seven_day_pct"; seven_day_color=$REPLY
         out+="${sep}${white}7d${reset} ${seven_day_color}${seven_day_pct}%${reset}"
         if [ -n "$builtin_seven_day_reset" ] && [ "$builtin_seven_day_reset" != "null" ]; then
-            seven_day_reset=$(date -j -r "$builtin_seven_day_reset" +"%b %-d, %H:%M" 2>/dev/null || date -d "@$builtin_seven_day_reset" +"%b %-d, %H:%M" 2>/dev/null)
             [ -n "$seven_day_reset" ] && out+=" ${dim}@${seven_day_reset}${reset}"
         fi
     fi
@@ -376,17 +416,9 @@ if $effective_builtin; then
     # Cache builtin values so they're available as fallback when API is unavailable.
     # Convert epoch resets_at to ISO 8601 for compatibility with the API-format cache parser.
     _fh_reset_json="null"
-    if [ -n "$builtin_five_hour_reset" ] && [ "$builtin_five_hour_reset" != "null" ] && [ "$builtin_five_hour_reset" != "0" ]; then
-        _fh_iso=$(date -u -r "$builtin_five_hour_reset" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || \
-                  date -u -d "@$builtin_five_hour_reset" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)
-        [ -n "$_fh_iso" ] && _fh_reset_json="\"$_fh_iso\""
-    fi
+    [ -n "$five_hour_iso" ] && _fh_reset_json="\"$five_hour_iso\""
     _sd_reset_json="null"
-    if [ -n "$builtin_seven_day_reset" ] && [ "$builtin_seven_day_reset" != "null" ] && [ "$builtin_seven_day_reset" != "0" ]; then
-        _sd_iso=$(date -u -r "$builtin_seven_day_reset" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || \
-                  date -u -d "@$builtin_seven_day_reset" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null)
-        [ -n "$_sd_iso" ] && _sd_reset_json="\"$_sd_iso\""
-    fi
+    [ -n "$seven_day_iso" ] && _sd_reset_json="\"$seven_day_iso\""
     printf '{"five_hour":{"utilization":%s,"resets_at":%s},"seven_day":{"utilization":%s,"resets_at":%s}}' \
         "${builtin_five_hour_pct:-0}" "$_fh_reset_json" \
         "${builtin_seven_day_pct:-0}" "$_sd_reset_json" > "$cache_file" 2>/dev/null
@@ -396,7 +428,7 @@ elif [ -n "$usage_data" ] && echo "$usage_data" | jq -e '.five_hour' >/dev/null 
     five_hour_pct=$(echo "$usage_data" | jq -r '.five_hour.utilization // 0' | awk '{printf "%.0f", $1}')
     five_hour_reset_iso=$(echo "$usage_data" | jq -r '.five_hour.resets_at // empty')
     five_hour_reset=$(format_reset_time "$five_hour_reset_iso" "time")
-    five_hour_color=$(usage_color "$five_hour_pct")
+    usage_color "$five_hour_pct"; five_hour_color=$REPLY
 
     out+="${sep}${white}5h${reset} ${five_hour_color}${five_hour_pct}%${reset}"
     [ -n "$five_hour_reset" ] && out+=" ${dim}@${five_hour_reset}${reset}"
@@ -405,7 +437,7 @@ elif [ -n "$usage_data" ] && echo "$usage_data" | jq -e '.five_hour' >/dev/null 
     seven_day_pct=$(echo "$usage_data" | jq -r '.seven_day.utilization // 0' | awk '{printf "%.0f", $1}')
     seven_day_reset_iso=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty')
     seven_day_reset=$(format_reset_time "$seven_day_reset_iso" "datetime")
-    seven_day_color=$(usage_color "$seven_day_pct")
+    usage_color "$seven_day_pct"; seven_day_color=$REPLY
 
     out+="${sep}${white}7d${reset} ${seven_day_color}${seven_day_pct}%${reset}"
     [ -n "$seven_day_reset" ] && out+=" ${dim}@${seven_day_reset}${reset}"
@@ -418,7 +450,7 @@ elif [ -n "$usage_data" ] && echo "$usage_data" | jq -e '.five_hour' >/dev/null 
         extra_limit=$(echo "$usage_data" | jq -r '.extra_usage.monthly_limit // 0' | LC_NUMERIC=C awk '{printf "%.2f", $1/100}')
         # Validate: if values are empty or contain unexpanded variables, show simple "enabled" label
         if [ -n "$extra_used" ] && [ -n "$extra_limit" ] && [[ "$extra_used" != *'$'* ]] && [[ "$extra_limit" != *'$'* ]]; then
-            extra_color=$(usage_color "$extra_pct")
+            usage_color "$extra_pct"; extra_color=$REPLY
             out+="${sep}${white}extra${reset} ${extra_color}\$${extra_used}/\$${extra_limit}${reset}"
         else
             out+="${sep}${white}extra${reset} ${green}enabled${reset}"
@@ -431,20 +463,16 @@ else
 fi
 
 # ===== Update check (cached, 24h TTL) =====
-version_cache_file="/tmp/claude/statusline-version-cache.json"
 version_cache_max_age=86400  # 24 hours
 
 version_needs_refresh=true
-version_data=""
 
 if [ -s "$version_cache_file" ]; then
-    vc_mtime=$(stat -c %Y "$version_cache_file" 2>/dev/null || stat -f %m "$version_cache_file" 2>/dev/null)
-    vc_now=$(date +%s)
-    vc_age=$(( vc_now - vc_mtime ))
+    vc_mtime=$(file_mtime "$version_cache_file")
+    vc_age=$(( now - vc_mtime ))
     if [ "$vc_age" -lt "$version_cache_max_age" ]; then
         version_needs_refresh=false
     fi
-    version_data=$(cat "$version_cache_file" 2>/dev/null)
 fi
 
 # Fetch in a detached background process so Claude Code's statusline timeout
@@ -465,11 +493,8 @@ if $version_needs_refresh; then
 fi
 
 update_line=""
-if [ -n "$version_data" ]; then
-    latest_tag=$(echo "$version_data" | jq -r '.tag_name // empty')
-    if [ -n "$latest_tag" ] && version_gt "$latest_tag" "$VERSION"; then
-        update_line="\n${dim}Update available: ${latest_tag} → https://github.com/haukurk/claude-status-line${reset}"
-    fi
+if [ -n "$latest_tag" ] && version_gt "$latest_tag" "$VERSION"; then
+    update_line="\n${dim}Update available: ${latest_tag} → https://github.com/haukurk/claude-status-line${reset}"
 fi
 
 # Output
